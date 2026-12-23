@@ -17,6 +17,7 @@ final class BatchAnalyzer
 
     /**
      * Executa auditoria e comparação (cumpridos vs. em curso vs. falhados) sobre um lote de tickets (só leitura).
+     * Utiliza prefetch de glpi_logs em lote e cache de acordos/calendários para evitar queries N+1.
      *
      * @param array{
      *   agreement?: string,
@@ -93,6 +94,16 @@ final class BatchAnalyzer
             'LIMIT' => $limit,
         ]);
 
+        $tickets = [];
+        $ticketIds = [];
+        foreach ($iterator as $row) {
+            $tickets[]   = $row;
+            $ticketIds[] = (int) $row['id'];
+        }
+
+        $transitionsByTicket = SlaCalculator::fetchStatusTransitionsBatch($ticketIds);
+        $agreementCache      = [];
+
         $compliant  = self::emptyBucket();
         $inProgress = self::emptyBucket();
         $breached   = self::emptyBucket();
@@ -104,10 +115,22 @@ final class BatchAnalyzer
         $drifts            = [];
         $invalidTickets    = [];
 
-        foreach ($iterator as $row) {
+        foreach ($tickets as $row) {
             $totalTickets++;
-            $ticketId = (int) $row['id'];
-            $result   = SlaCalculator::analyze($row, $analysisTime);
+            $ticketId       = (int) $row['id'];
+            $transitionData = $transitionsByTicket[$ticketId] ?? [
+                'valid'        => true,
+                'transitions'  => [],
+                'invalid_rows' => 0,
+            ];
+
+            $result   = SlaCalculator::analyze(
+                $row,
+                $analysisTime,
+                [$agreementKey],
+                $transitionData,
+                $agreementCache
+            );
             $agree    = $result['agreements'][$agreementKey];
             $eval     = $agree['evaluation'];
             $timeline = $agree['timeline'];

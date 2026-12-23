@@ -113,5 +113,21 @@ assertSameValue(1, count($tlSingle['intervals']), 'Sem transições: 1 intervalo
 assertSameValue(3600, $tlSingle['active_wall_seconds'], 'Sem transições: 3600s ativos');
 assertSameValue(0, $tlSingle['waiting_wall_seconds'], 'Sem transições: 0s pausa');
 
+// 8. Agrupamento em lote (fail-closed isolado por ticket)
+$batchRows = [
+    ['id' => 100, 'items_id' => 10, 'date_mod' => '2026-12-23 09:10:00', 'old_value' => '2', 'new_value' => '4'],
+    ['id' => 101, 'items_id' => 11, 'date_mod' => '2026-12-23 09:15:00', 'old_value' => 'Assigned', 'new_value' => '4'],
+    ['id' => 102, 'items_id' => 11, 'date_mod' => '2026-12-23 09:20:00', 'old_value' => '4', 'new_value' => '2'],
+    ['id' => 103, 'items_id' => 10, 'date_mod' => '2026-12-23 09:25:00', 'old_value' => '4', 'new_value' => '2'],
+];
+$grouped = SlaCalculator::groupTransitionRows($batchRows, [10, 11, 12]);
+assertSameValue(true, $grouped[10]['valid'], 'Batch group: ticket 10 válido');
+assertSameValue(2, count($grouped[10]['transitions']), 'Batch group: ticket 10 tem 2 transições');
+assertSameValue(false, $grouped[11]['valid'], 'Batch group: ticket 11 invalidado (fail-closed isolado)');
+assertSameValue([], $grouped[11]['transitions'], 'Batch group: ticket 11 sem transições após erro');
+assertSameValue(1, $grouped[11]['invalid_rows'], 'Batch group: ticket 11 contabiliza 1 linha inválida');
+assertSameValue(true, $grouped[12]['valid'], 'Batch group: ticket 12 sem registos permanece válido');
+assertSameValue([], $grouped[12]['transitions'], 'Batch group: ticket 12 tem 0 transições');
+
 echo "\nResumo: {$passed} passou, {$failed} falhou.\n";
 exit($failed > 0 ? 1 : 0);
