@@ -15,9 +15,12 @@ use SLA;
 final class SlaCalculator
 {
     /**
-     * Executa a análise completa (só leitura) de SLA (TTR/TTO) e OLA (TTR/TTO) de um ticket.
+     * Executa a análise (só leitura) de SLA (TTR/TTO) e OLA (TTR/TTO) de um ticket.
      *
      * @param array<string, mixed> $ticketFields
+     * @param ?list<string> $onlyAgreements Lista opcional de acordos a avaliar (ex.: ['sla_ttr'])
+     * @param ?array{valid:bool, transitions:list<array{id:int, date_mod:string, old_value:int, new_value:int}>, invalid_rows:int} $preloadedTransitionData
+     * @param ?array<string, array<string, mixed>> $agreementCache Cache em memória opcional para modo batch
      * @return array{
      *   agreements: array<string, array<string, mixed>>,
      *   transitions: list<array{id:int, date_mod:string, old_value:int, new_value:int}>,
@@ -30,13 +33,20 @@ final class SlaCalculator
      *   }
      * }
      */
-    public static function analyze(array $ticketFields, string $analysisTime): array
-    {
+    public static function analyze(
+        array $ticketFields,
+        string $analysisTime,
+        ?array $onlyAgreements = null,
+        ?array $preloadedTransitionData = null,
+        ?array &$agreementCache = null
+    ): array {
         $ticketId       = (int) ($ticketFields['id'] ?? 0);
         $entitiesId     = (int) ($ticketFields['entities_id'] ?? 0);
-        $transitionData = $ticketId > 0
-            ? self::fetchStatusTransitions($ticketId)
-            : ['valid' => true, 'transitions' => [], 'invalid_rows' => 0];
+        $transitionData = $preloadedTransitionData ?? (
+            $ticketId > 0
+                ? self::fetchStatusTransitions($ticketId)
+                : ['valid' => true, 'transitions' => [], 'invalid_rows' => 0]
+        );
         $transitions    = $transitionData['transitions'];
         $baseTimeline   = self::buildBaseTimeline(
             $ticketFields,
@@ -90,9 +100,23 @@ final class SlaCalculator
 
         $agreements = [];
         foreach ($definitions as $key => $def) {
+            if ($onlyAgreements !== null && !in_array($key, $onlyAgreements, true)) {
+                continue;
+            }
+
             $agreementId = (int) ($ticketFields[$def['id_field']] ?? 0);
-            $info        = self::fetchAgreementInfo($def['class'], $agreementId, $entitiesId, $def['label']);
-            $beginDate   = self::resolveBeginDate($ticketFields, $def['begin_field']);
+            $cacheKey    = $def['class'] . ':' . $agreementId . ':' . $entitiesId;
+
+            if ($agreementCache !== null && array_key_exists($cacheKey, $agreementCache)) {
+                $info = $agreementCache[$cacheKey];
+            } else {
+                $info = self::fetchAgreementInfo($def['class'], $agreementId, $entitiesId, $def['label']);
+                if ($agreementCache !== null) {
+                    $agreementCache[$cacheKey] = $info;
+                }
+            }
+
+            $beginDate = self::resolveBeginDate($ticketFields, $def['begin_field']);
 
             if ($def['mode'] === 'ttr') {
                 $timeline   = self::buildAgreementTimeline($baseTimeline, $info, $beginDate);
@@ -124,8 +148,7 @@ final class SlaCalculator
     }
 
     /**
-     * Ingestão só de leitura: transições de estado (id_search_option = 12, linked_action = 0) em glpi_logs.
-     * Fail-closed: qualquer registo com valores não numéricos ou data inválida marca o histórico como inválido.
+     * Ingestão só de leitura para um ticket: delega na leitura em lote.
      *
      * @return array{
      *   valid: bool,
@@ -135,46 +158,121 @@ final class SlaCalculator
      */
     public static function fetchStatusTransitions(int $ticketId): array
     {
+        if ($ticketId <= 0) {
+            return ['valid' => true, 'transitions' => [], 'invalid_rows' => 0];
+        }
+
+        $batch = self::fetchStatusTransitionsBatch([$ticketId]);
+        return $batch[$ticketId] ?? ['valid' => true, 'transitions' => [], 'invalid_rows' => 0];
+    }
+
+    /**
+     * Ingestão em lote (só leitura) das transições de estado em glpi_logs para vários tickets.
+     *
+     * @param list<int> $ticketIds
+     * @return array<int, array{
+     *   valid: bool,
+     *   transitions: list<array{id:int, date_mod:string, old_value:int, new_value:int}>,
+     *   invalid_rows: int
+     * }>
+     */
+    public static function fetchStatusTransitionsBatch(array $ticketIds): array
+    {
         global $DB;
 
-        $iterator = $DB->request([
-            'SELECT' => ['id', 'date_mod', 'old_value', 'new_value'],
-            'FROM'   => 'glpi_logs',
-            'WHERE'  => [
-                'itemtype'         => 'Ticket',
-                'items_id'         => $ticketId,
-                'id_search_option' => 12,
-                'linked_action'    => 0,
-            ],
-            'ORDER'  => ['date_mod ASC', 'id ASC'],
-        ]);
+        $uniqueIds = array_values(array_unique(array_filter(
+            array_map('intval', $ticketIds),
+            static fn (int $id): bool => $id > 0
+        )));
 
-        $transitions = [];
-        $invalidRows = 0;
+        if ($uniqueIds === []) {
+            return [];
+        }
 
-        foreach ($iterator as $row) {
+        $result = [];
+        foreach (array_chunk($uniqueIds, 500) as $chunk) {
+            $iterator = $DB->request([
+                'SELECT' => ['id', 'items_id', 'date_mod', 'old_value', 'new_value'],
+                'FROM'   => 'glpi_logs',
+                'WHERE'  => [
+                    'itemtype'         => 'Ticket',
+                    'items_id'         => $chunk,
+                    'id_search_option' => 12,
+                    'linked_action'    => 0,
+                ],
+                'ORDER'  => ['items_id ASC', 'date_mod ASC', 'id ASC'],
+            ]);
+
+            $grouped = self::groupTransitionRows($iterator, $chunk);
+            foreach ($grouped as $tid => $data) {
+                $result[$tid] = $data;
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * Agrupa e valida linhas de glpi_logs por ticket (fail-closed isolado por ticket).
+     *
+     * @param iterable<array<string, mixed>> $rows
+     * @param list<int> $ticketIds
+     * @return array<int, array{
+     *   valid: bool,
+     *   transitions: list<array{id:int, date_mod:string, old_value:int, new_value:int}>,
+     *   invalid_rows: int
+     * }>
+     */
+    public static function groupTransitionRows(iterable $rows, array $ticketIds = []): array
+    {
+        $grouped = [];
+        foreach ($ticketIds as $id) {
+            $tid = (int) $id;
+            if ($tid > 0) {
+                $grouped[$tid] = [
+                    'valid'        => true,
+                    'transitions'  => [],
+                    'invalid_rows' => 0,
+                ];
+            }
+        }
+
+        foreach ($rows as $row) {
+            $tid = (int) ($row['items_id'] ?? 0);
+            if ($tid <= 0) {
+                continue;
+            }
+            if (!isset($grouped[$tid])) {
+                $grouped[$tid] = [
+                    'valid'        => true,
+                    'transitions'  => [],
+                    'invalid_rows' => 0,
+                ];
+            }
+
             $dateMod = (string) ($row['date_mod'] ?? '');
             if (
                 !is_numeric($row['old_value'] ?? null)
                 || !is_numeric($row['new_value'] ?? null)
                 || self::parseDateTime($dateMod) === null
             ) {
-                $invalidRows++;
+                $grouped[$tid]['invalid_rows']++;
+                $grouped[$tid]['valid']       = false;
+                $grouped[$tid]['transitions'] = [];
                 continue;
             }
-            $transitions[] = [
-                'id'        => (int) $row['id'],
-                'date_mod'  => $dateMod,
-                'old_value' => (int) $row['old_value'],
-                'new_value' => (int) $row['new_value'],
-            ];
+
+            if ($grouped[$tid]['valid']) {
+                $grouped[$tid]['transitions'][] = [
+                    'id'        => (int) ($row['id'] ?? 0),
+                    'date_mod'  => $dateMod,
+                    'old_value' => (int) $row['old_value'],
+                    'new_value' => (int) $row['new_value'],
+                ];
+            }
         }
 
-        return [
-            'valid'        => $invalidRows === 0,
-            'transitions'  => $invalidRows === 0 ? $transitions : [],
-            'invalid_rows' => $invalidRows,
-        ];
+        return $grouped;
     }
 
     /**
