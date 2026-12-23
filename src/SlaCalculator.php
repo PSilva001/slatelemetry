@@ -8,59 +8,108 @@ use Calendar;
 use CommonITILObject;
 use DateTimeImmutable;
 use Entity;
+use LevelAgreement;
+use OLA;
 use SLA;
 
 final class SlaCalculator
 {
     /**
-     * Executa a análise completa (só leitura) de um ticket para o SLA TTR.
+     * Executa a análise completa (só leitura) de SLA (TTR/TTO) e OLA (TTR/TTO) de um ticket.
      *
      * @param array<string, mixed> $ticketFields
      * @return array{
-     *   sla: array{
-     *     has_sla: bool,
-     *     supported: bool,
-     *     id: int,
-     *     name: string,
-     *     sla_object: ?SLA,
-     *     duration_seconds: ?int,
-     *     definition_time: string,
-     *     work_in_days: bool,
-     *     calendar_id: int,
-     *     calendar_name: string,
-     *     unsupported_reason: ?string
-     *   },
-     *   timeline: array{
+     *   agreements: array<string, array<string, mixed>>,
+     *   transitions: list<array{id:int, date_mod:string, old_value:int, new_value:int}>,
+     *   base_timeline: array{
      *     valid: bool,
-     *     intervals: list<array{status:int, start:string, end:string, wall_seconds:?int, sla_seconds:?int, role:string, ongoing:bool}>,
+     *     intervals: list<array{status:int, start:string, end:string, wall_seconds:?int, role:string, ongoing:bool}>,
      *     active_wall_seconds: ?int,
-     *     waiting_wall_seconds: ?int,
-     *     active_sla_seconds: ?int,
-     *     waiting_sla_seconds: ?int
-     *   },
-     *   evaluation: array{
-     *     status_note: string,
-     *     margin_seconds: ?int,
-     *     calculated_deadline: ?string,
-     *     deadline_label: string,
-     *     diff_vs_glpi_seconds: ?int
+     *     waiting_wall_seconds: ?int
      *   }
      * }
      */
     public static function analyze(array $ticketFields, string $analysisTime): array
     {
-        $ticketId    = (int) ($ticketFields['id'] ?? 0);
-        $entitiesId  = (int) ($ticketFields['entities_id'] ?? 0);
-        $slaId       = (int) ($ticketFields['slas_id_ttr'] ?? 0);
-        $slaInfo     = self::fetchSlaInfo($slaId, $entitiesId);
-        $transitions = $ticketId > 0 ? self::fetchStatusTransitions($ticketId) : [];
-        $timeline    = self::buildStateTimeline($ticketFields, $transitions, $slaInfo, $analysisTime);
-        $evaluation  = self::evaluateSla($ticketFields, $timeline, $slaInfo, $analysisTime);
+        $ticketId     = (int) ($ticketFields['id'] ?? 0);
+        $entitiesId   = (int) ($ticketFields['entities_id'] ?? 0);
+        $transitions  = $ticketId > 0 ? self::fetchStatusTransitions($ticketId) : [];
+        $baseTimeline = self::buildBaseTimeline($ticketFields, $transitions, $analysisTime);
+
+        $definitions = [
+            'sla_ttr' => [
+                'key'             => 'sla_ttr',
+                'label'           => 'SLA TTR (Resolução)',
+                'class'           => SLA::class,
+                'mode'            => 'ttr',
+                'id_field'        => 'slas_id_ttr',
+                'deadline_field'  => 'time_to_resolve',
+                'begin_field'     => 'date',
+                'waiting_field'   => 'sla_waiting_duration',
+            ],
+            'sla_tto' => [
+                'key'             => 'sla_tto',
+                'label'           => 'SLA TTO (Atendimento)',
+                'class'           => SLA::class,
+                'mode'            => 'tto',
+                'id_field'        => 'slas_id_tto',
+                'deadline_field'  => 'time_to_own',
+                'begin_field'     => 'date',
+                'waiting_field'   => null,
+            ],
+            'ola_ttr' => [
+                'key'             => 'ola_ttr',
+                'label'           => 'OLA TTR (Resolução Interna)',
+                'class'           => OLA::class,
+                'mode'            => 'ttr',
+                'id_field'        => 'olas_id_ttr',
+                'deadline_field'  => 'internal_time_to_resolve',
+                'begin_field'     => 'ola_ttr_begin_date',
+                'waiting_field'   => 'ola_waiting_duration',
+            ],
+            'ola_tto' => [
+                'key'             => 'ola_tto',
+                'label'           => 'OLA TTO (Atendimento Interno)',
+                'class'           => OLA::class,
+                'mode'            => 'tto',
+                'id_field'        => 'olas_id_tto',
+                'deadline_field'  => 'internal_time_to_own',
+                'begin_field'     => 'ola_tto_begin_date',
+                'waiting_field'   => null,
+            ],
+        ];
+
+        $agreements = [];
+        foreach ($definitions as $key => $def) {
+            $agreementId = (int) ($ticketFields[$def['id_field']] ?? 0);
+            $info        = self::fetchAgreementInfo($def['class'], $agreementId, $entitiesId, $def['label']);
+            $beginDate   = self::resolveBeginDate($ticketFields, $def['begin_field']);
+
+            if ($def['mode'] === 'ttr') {
+                $timeline   = self::buildAgreementTimeline($baseTimeline, $info, $beginDate);
+                $evaluation = self::evaluateTtr($ticketFields, $timeline, $info, $beginDate, $def['deadline_field'], $analysisTime);
+            } else {
+                $timeline   = null;
+                $evaluation = self::evaluateTto($ticketFields, $info, $beginDate, $def['deadline_field'], $analysisTime);
+            }
+
+            $agreements[$key] = [
+                'key'            => $key,
+                'label'          => $def['label'],
+                'mode'           => $def['mode'],
+                'begin_date'     => $beginDate,
+                'deadline_field' => $def['deadline_field'],
+                'waiting_field'  => $def['waiting_field'],
+                'info'           => $info,
+                'timeline'       => $timeline,
+                'evaluation'     => $evaluation,
+            ];
+        }
 
         return [
-            'sla'        => $slaInfo,
-            'timeline'   => $timeline,
-            'evaluation' => $evaluation,
+            'agreements'    => $agreements,
+            'transitions'   => $transitions,
+            'base_timeline' => $baseTimeline,
         ];
     }
 
@@ -102,14 +151,15 @@ final class SlaCalculator
     }
 
     /**
-     * Ingestão só de leitura: carrega SLA TTR e respetivo calendário (próprio ou herdado da entidade).
+     * Carrega um SLA ou OLA (LevelAgreement) e resolve o respetivo calendário.
      *
+     * @param class-string<LevelAgreement> $agreementClass
      * @return array{
-     *   has_sla: bool,
+     *   has_agreement: bool,
      *   supported: bool,
      *   id: int,
      *   name: string,
-     *   sla_object: ?SLA,
+     *   object: ?LevelAgreement,
      *   duration_seconds: ?int,
      *   definition_time: string,
      *   work_in_days: bool,
@@ -118,44 +168,48 @@ final class SlaCalculator
      *   unsupported_reason: ?string
      * }
      */
-    public static function fetchSlaInfo(int $slaId, int $entitiesId): array
-    {
-        if ($slaId <= 0) {
+    public static function fetchAgreementInfo(
+        string $agreementClass,
+        int $agreementId,
+        int $entitiesId,
+        string $label
+    ): array {
+        if ($agreementId <= 0) {
             return [
-                'has_sla'            => false,
+                'has_agreement'      => false,
                 'supported'          => false,
                 'id'                 => 0,
                 'name'               => '',
-                'sla_object'         => null,
+                'object'             => null,
                 'duration_seconds'   => null,
                 'definition_time'    => '',
                 'work_in_days'       => false,
                 'calendar_id'        => 0,
                 'calendar_name'      => 'sem dados',
-                'unsupported_reason' => 'Sem SLA TTR associado',
+                'unsupported_reason' => 'Sem ' . $label . ' associado',
             ];
         }
 
-        $sla = new SLA();
-        if (!$sla->getFromDB($slaId)) {
+        $agreement = new $agreementClass();
+        if (!$agreement->getFromDB($agreementId)) {
             return [
-                'has_sla'            => false,
+                'has_agreement'      => false,
                 'supported'          => false,
-                'id'                 => $slaId,
+                'id'                 => $agreementId,
                 'name'               => '',
-                'sla_object'         => null,
+                'object'             => null,
                 'duration_seconds'   => null,
                 'definition_time'    => '',
                 'work_in_days'       => false,
                 'calendar_id'        => 0,
                 'calendar_name'      => 'sem dados',
-                'unsupported_reason' => 'SLA TTR não encontrado',
+                'unsupported_reason' => $label . ' não encontrado (ID ' . $agreementId . ')',
             ];
         }
 
-        $definitionTime    = (string) ($sla->fields['definition_time'] ?? '');
-        $useTicketCalendar = (int) ($sla->fields['use_ticket_calendar'] ?? 0);
-        $durationSeconds   = (int) $sla->getTime();
+        $definitionTime    = (string) ($agreement->fields['definition_time'] ?? '');
+        $useTicketCalendar = (int) ($agreement->fields['use_ticket_calendar'] ?? 0);
+        $durationSeconds   = (int) $agreement->getTime();
         $workInDays        = in_array($definitionTime, ['day', 'month'], true);
 
         if ($useTicketCalendar === 1) {
@@ -165,17 +219,17 @@ final class SlaCalculator
                 'calendars_id',
                 0
             );
-            $sla->setTicketCalendar($entityCalendarId);
+            $agreement->setTicketCalendar($entityCalendarId);
         }
 
-        $calendarId        = (int) ($sla->fields['calendars_id'] ?? 0);
+        $calendarId        = (int) ($agreement->fields['calendars_id'] ?? 0);
         $calendarSuffix    = $useTicketCalendar === 1 ? ' [herdado da entidade]' : '';
         $supported         = false;
         $unsupportedReason = null;
         $calendarName      = '24x7 (sem calendário)' . $calendarSuffix;
 
         if (!in_array($definitionTime, ['minute', 'hour', 'day', 'month'], true) || $durationSeconds <= 0) {
-            $unsupportedReason = 'Unidade de SLA não suportada (' . $definitionTime . ')';
+            $unsupportedReason = 'Unidade não suportada (' . $definitionTime . ')';
         } elseif ($calendarId === 0) {
             $supported = true;
         } else {
@@ -192,11 +246,11 @@ final class SlaCalculator
         }
 
         return [
-            'has_sla'            => true,
+            'has_agreement'      => true,
             'supported'          => $supported,
-            'id'                 => $slaId,
-            'name'               => (string) ($sla->fields['name'] ?? ''),
-            'sla_object'         => $supported ? $sla : null,
+            'id'                 => $agreementId,
+            'name'               => (string) ($agreement->fields['name'] ?? ''),
+            'object'             => $supported ? $agreement : null,
             'duration_seconds'   => $durationSeconds > 0 ? $durationSeconds : null,
             'definition_time'    => $definitionTime,
             'work_in_days'       => $workInDays,
@@ -207,24 +261,20 @@ final class SlaCalculator
     }
 
     /**
-     * Cálculo puro da sequência de estados com durações de relógio e de calendário SLA.
+     * Linha temporal base de estados (relógio corrido) a partir da abertura do ticket.
      *
      * @param array<string, mixed> $ticketFields
      * @param list<array{id:int, date_mod:string, old_value:int, new_value:int}> $transitions
-     * @param array{has_sla:bool, supported:bool, sla_object:?SLA} $slaInfo
      * @return array{
      *   valid: bool,
-     *   intervals: list<array{status:int, start:string, end:string, wall_seconds:?int, sla_seconds:?int, role:string, ongoing:bool}>,
+     *   intervals: list<array{status:int, start:string, end:string, wall_seconds:?int, role:string, ongoing:bool}>,
      *   active_wall_seconds: ?int,
-     *   waiting_wall_seconds: ?int,
-     *   active_sla_seconds: ?int,
-     *   waiting_sla_seconds: ?int
+     *   waiting_wall_seconds: ?int
      * }
      */
-    public static function buildStateTimeline(
+    public static function buildBaseTimeline(
         array $ticketFields,
         array $transitions,
-        array $slaInfo,
         string $analysisTime
     ): array {
         $openDate = (string) ($ticketFields['date'] ?? '');
@@ -234,44 +284,27 @@ final class SlaCalculator
                 'intervals'            => [],
                 'active_wall_seconds'  => null,
                 'waiting_wall_seconds' => null,
-                'active_sla_seconds'   => null,
-                'waiting_sla_seconds'  => null,
             ];
         }
 
-        $slaObject       = $slaInfo['sla_object'];
         $currentStatus   = $transitions !== [] ? $transitions[0]['old_value'] : (int) ($ticketFields['status'] ?? 0);
         $cursorStart     = $openDate;
         $intervals       = [];
         $activeWallSecs  = 0;
         $waitingWallSecs = 0;
-        $activeSlaSecs   = 0;
-        $waitingSlaSecs  = 0;
         $hasInvalidSpan  = false;
 
         foreach ($transitions as $tr) {
             $wallSeconds = self::diffSeconds($cursorStart, $tr['date_mod']);
             $role        = self::classifyStatus($currentStatus);
-            $slaSeconds  = null;
 
             if ($wallSeconds === null || $wallSeconds < 0) {
                 $hasInvalidSpan = true;
                 $wallSeconds    = null;
-            } else {
-                if ($slaObject instanceof SLA) {
-                    $slaSeconds = (int) $slaObject->getActiveTimeBetween($cursorStart, $tr['date_mod']);
-                }
-                if ($role === 'active') {
-                    $activeWallSecs += $wallSeconds;
-                    if ($slaSeconds !== null) {
-                        $activeSlaSecs += $slaSeconds;
-                    }
-                } elseif ($role === 'waiting') {
-                    $waitingWallSecs += $wallSeconds;
-                    if ($slaSeconds !== null) {
-                        $waitingSlaSecs += $slaSeconds;
-                    }
-                }
+            } elseif ($role === 'active') {
+                $activeWallSecs += $wallSeconds;
+            } elseif ($role === 'waiting') {
+                $waitingWallSecs += $wallSeconds;
             }
 
             $intervals[] = [
@@ -279,7 +312,6 @@ final class SlaCalculator
                 'start'        => $cursorStart,
                 'end'          => $tr['date_mod'],
                 'wall_seconds' => $wallSeconds,
-                'sla_seconds'  => $slaSeconds,
                 'role'         => $role,
                 'ongoing'      => false,
             ];
@@ -290,26 +322,14 @@ final class SlaCalculator
 
         $finalRole = self::classifyStatus($currentStatus);
         $finalWall = self::diffSeconds($cursorStart, $analysisTime);
-        $finalSla  = null;
 
         if ($finalWall === null || $finalWall < 0) {
             $hasInvalidSpan = true;
             $finalWall      = null;
-        } else {
-            if ($slaObject instanceof SLA) {
-                $finalSla = (int) $slaObject->getActiveTimeBetween($cursorStart, $analysisTime);
-            }
-            if ($finalRole === 'active') {
-                $activeWallSecs += $finalWall;
-                if ($finalSla !== null) {
-                    $activeSlaSecs += $finalSla;
-                }
-            } elseif ($finalRole === 'waiting') {
-                $waitingWallSecs += $finalWall;
-                if ($finalSla !== null) {
-                    $waitingSlaSecs += $finalSla;
-                }
-            }
+        } elseif ($finalRole === 'active') {
+            $activeWallSecs += $finalWall;
+        } elseif ($finalRole === 'waiting') {
+            $waitingWallSecs += $finalWall;
         }
 
         $intervals[] = [
@@ -317,94 +337,175 @@ final class SlaCalculator
             'start'        => $cursorStart,
             'end'          => $analysisTime,
             'wall_seconds' => $finalWall,
-            'sla_seconds'  => $finalSla,
             'role'         => $finalRole,
             'ongoing'      => true,
         ];
-
-        $hasSlaCalc = !$hasInvalidSpan && ($slaObject instanceof SLA);
 
         return [
             'valid'                => !$hasInvalidSpan,
             'intervals'            => $intervals,
             'active_wall_seconds'  => $hasInvalidSpan ? null : $activeWallSecs,
             'waiting_wall_seconds' => $hasInvalidSpan ? null : $waitingWallSecs,
-            'active_sla_seconds'   => $hasSlaCalc ? $activeSlaSecs : null,
-            'waiting_sla_seconds'  => $hasSlaCalc ? $waitingSlaSecs : null,
         ];
     }
 
     /**
-     * Cálculo independente de margem útil, data-limite (com calendário) e comparação com o TTR do GLPI.
+     * Projeta a linha temporal de estados no calendário e na data de início de um acordo TTR (SLA ou OLA).
      *
-     * @param array<string, mixed> $ticketFields
-     * @param array{valid:bool, intervals:list<array{status:int, start:string, end:string, wall_seconds:?int, sla_seconds:?int, role:string, ongoing:bool}>, active_sla_seconds:?int, waiting_sla_seconds:?int} $timeline
-     * @param array{has_sla:bool, supported:bool, sla_object:?SLA, duration_seconds:?int, work_in_days:bool, unsupported_reason:?string} $slaInfo
+     * @param array{valid:bool, intervals:list<array{status:int, start:string, end:string, wall_seconds:?int, role:string, ongoing:bool}>} $baseTimeline
+     * @param array{has_agreement:bool, supported:bool, object:?LevelAgreement} $info
      * @return array{
-     *   status_note: string,
-     *   margin_seconds: ?int,
-     *   calculated_deadline: ?string,
-     *   deadline_label: string,
-     *   diff_vs_glpi_seconds: ?int
+     *   valid: bool,
+     *   intervals: list<array{status:int, start:string, end:string, wall_seconds:?int, agreement_seconds:?int, role:string, ongoing:bool}>,
+     *   active_wall_seconds: ?int,
+     *   waiting_wall_seconds: ?int,
+     *   active_agreement_seconds: ?int,
+     *   waiting_agreement_seconds: ?int
      * }
      */
-    public static function evaluateSla(
+    private static function buildAgreementTimeline(
+        array $baseTimeline,
+        array $info,
+        string $beginDate
+    ): array {
+        $object = $info['object'];
+        if (!$baseTimeline['valid'] || $beginDate === '' || self::parseDateTime($beginDate) === null) {
+            return [
+                'valid'                     => false,
+                'intervals'                 => [],
+                'active_wall_seconds'       => null,
+                'waiting_wall_seconds'      => null,
+                'active_agreement_seconds'  => null,
+                'waiting_agreement_seconds' => null,
+            ];
+        }
+
+        $intervals          = [];
+        $activeWallSecs     = 0;
+        $waitingWallSecs    = 0;
+        $activeAgreeSecs    = 0;
+        $waitingAgreeSecs   = 0;
+
+        foreach ($baseTimeline['intervals'] as $span) {
+            if ($span['end'] < $beginDate) {
+                continue;
+            }
+            $effStart = $span['start'] < $beginDate ? $beginDate : $span['start'];
+            $wallSecs = self::diffSeconds($effStart, $span['end']);
+            $agreeSecs = ($object instanceof LevelAgreement)
+                ? (int) $object->getActiveTimeBetween($effStart, $span['end'])
+                : null;
+
+            if ($wallSecs !== null && $wallSecs >= 0) {
+                if ($span['role'] === 'active') {
+                    $activeWallSecs += $wallSecs;
+                    if ($agreeSecs !== null) {
+                        $activeAgreeSecs += $agreeSecs;
+                    }
+                } elseif ($span['role'] === 'waiting') {
+                    $waitingWallSecs += $wallSecs;
+                    if ($agreeSecs !== null) {
+                        $waitingAgreeSecs += $agreeSecs;
+                    }
+                }
+            }
+
+            $intervals[] = [
+                'status'            => $span['status'],
+                'start'             => $effStart,
+                'end'               => $span['end'],
+                'wall_seconds'      => $wallSecs,
+                'agreement_seconds' => $agreeSecs,
+                'role'              => $span['role'],
+                'ongoing'           => $span['ongoing'],
+            ];
+        }
+
+        $hasCalc = $object instanceof LevelAgreement;
+
+        return [
+            'valid'                     => $intervals !== [],
+            'intervals'                 => $intervals,
+            'active_wall_seconds'       => $activeWallSecs,
+            'waiting_wall_seconds'      => $waitingWallSecs,
+            'active_agreement_seconds'  => $hasCalc ? $activeAgreeSecs : null,
+            'waiting_agreement_seconds' => $hasCalc ? $waitingAgreeSecs : null,
+        ];
+    }
+
+    /**
+     * Avaliação independente de um acordo TTR (SLA TTR ou OLA TTR).
+     *
+     * @param array<string, mixed> $ticketFields
+     * @param array<string, mixed> $timeline
+     * @param array<string, mixed> $info
+     * @return array<string, mixed>
+     */
+    private static function evaluateTtr(
         array $ticketFields,
         array $timeline,
-        array $slaInfo,
+        array $info,
+        string $beginDate,
+        string $deadlineField,
         string $analysisTime
     ): array {
-        $slaObject = $slaInfo['sla_object'];
-
-        if (!$slaInfo['has_sla'] || !$slaInfo['supported'] || !($slaObject instanceof SLA) || $slaInfo['duration_seconds'] === null) {
+        $object = $info['object'];
+        if (!$info['has_agreement'] || !$info['supported'] || !($object instanceof LevelAgreement) || $info['duration_seconds'] === null) {
             return [
-                'status_note'          => (string) ($slaInfo['unsupported_reason'] ?? 'sem dados'),
+                'status_note'          => (string) ($info['unsupported_reason'] ?? 'sem dados'),
+                'active_seconds'       => null,
+                'active_wall_seconds'  => null,
+                'waiting_seconds'      => null,
                 'margin_seconds'       => null,
                 'calculated_deadline'  => null,
                 'deadline_label'       => 'sem dados',
+                'glpi_deadline'        => (string) ($ticketFields[$deadlineField] ?? ''),
                 'diff_vs_glpi_seconds' => null,
             ];
         }
 
         if (
             !$timeline['valid']
-            || $timeline['active_sla_seconds'] === null
-            || $timeline['waiting_sla_seconds'] === null
+            || $timeline['active_agreement_seconds'] === null
+            || $timeline['waiting_agreement_seconds'] === null
             || $timeline['intervals'] === []
         ) {
             return [
                 'status_note'          => 'Historial incompleto ou inválido',
+                'active_seconds'       => null,
+                'active_wall_seconds'  => null,
+                'waiting_seconds'      => null,
                 'margin_seconds'       => null,
                 'calculated_deadline'  => null,
                 'deadline_label'       => 'sem dados',
+                'glpi_deadline'        => (string) ($ticketFields[$deadlineField] ?? ''),
                 'diff_vs_glpi_seconds' => null,
             ];
         }
 
-        $openDate           = (string) ($ticketFields['date'] ?? '');
-        $glpiTtr            = (string) ($ticketFields['time_to_resolve'] ?? '');
+        $glpiDeadline       = (string) ($ticketFields[$deadlineField] ?? '');
         $lastInterval       = $timeline['intervals'][count($timeline['intervals']) - 1];
         $lastRole           = $lastInterval['role'];
         $calculatedDeadline = null;
         $diffVsGlpi         = null;
 
-        $completedWaitingSla = $timeline['waiting_sla_seconds'];
-        if ($lastRole === 'waiting' && $lastInterval['sla_seconds'] !== null) {
-            $completedWaitingSla -= $lastInterval['sla_seconds'];
+        $completedWaiting = $timeline['waiting_agreement_seconds'];
+        if ($lastRole === 'waiting' && $lastInterval['agreement_seconds'] !== null) {
+            $completedWaiting -= $lastInterval['agreement_seconds'];
         }
 
-        $computed     = $slaObject->computeDate($openDate, $completedWaitingSla);
+        $computed     = $object->computeDate($beginDate, $completedWaiting);
         $baseDeadline = is_string($computed) && $computed !== '' ? $computed : null;
 
-        if ($slaInfo['work_in_days'] && $baseDeadline !== null) {
+        if ($info['work_in_days'] && $baseDeadline !== null) {
             $refTime = ($lastRole === 'terminal' || $lastRole === 'waiting') ? $lastInterval['start'] : $analysisTime;
             if ($refTime <= $baseDeadline) {
-                $marginSeconds = (int) $slaObject->getActiveTimeBetween($refTime, $baseDeadline);
+                $marginSeconds = (int) $object->getActiveTimeBetween($refTime, $baseDeadline);
             } else {
-                $marginSeconds = -1 * (int) $slaObject->getActiveTimeBetween($baseDeadline, $refTime);
+                $marginSeconds = -1 * (int) $object->getActiveTimeBetween($baseDeadline, $refTime);
             }
         } else {
-            $marginSeconds = $slaInfo['duration_seconds'] - $timeline['active_sla_seconds'];
+            $marginSeconds = $info['duration_seconds'] - $timeline['active_agreement_seconds'];
         }
 
         if ($lastRole === 'terminal') {
@@ -426,17 +527,127 @@ final class SlaCalculator
             $deadlineLabel      = $calculatedDeadline ?? 'sem dados';
         }
 
-        if ($calculatedDeadline !== null && $glpiTtr !== '') {
-            $diffVsGlpi = self::diffSeconds($glpiTtr, $calculatedDeadline);
+        if ($calculatedDeadline !== null && $glpiDeadline !== '') {
+            $diffVsGlpi = self::diffSeconds($glpiDeadline, $calculatedDeadline);
         }
 
         return [
             'status_note'          => $statusNote,
+            'active_seconds'       => $timeline['active_agreement_seconds'],
+            'active_wall_seconds'  => $timeline['active_wall_seconds'],
+            'waiting_seconds'      => $timeline['waiting_agreement_seconds'],
             'margin_seconds'       => $marginSeconds,
             'calculated_deadline'  => $calculatedDeadline,
             'deadline_label'       => $deadlineLabel,
+            'glpi_deadline'        => $glpiDeadline,
             'diff_vs_glpi_seconds' => $diffVsGlpi,
         ];
+    }
+
+    /**
+     * Avaliação independente de um acordo TTO (SLA TTO ou OLA TTO).
+     * TTO não suspende em Pending e fecha com takeintoaccountdate.
+     *
+     * @param array<string, mixed> $ticketFields
+     * @param array<string, mixed> $info
+     * @return array<string, mixed>
+     */
+    private static function evaluateTto(
+        array $ticketFields,
+        array $info,
+        string $beginDate,
+        string $deadlineField,
+        string $analysisTime
+    ): array {
+        $object       = $info['object'];
+        $glpiDeadline = (string) ($ticketFields[$deadlineField] ?? '');
+
+        if (!$info['has_agreement'] || !$info['supported'] || !($object instanceof LevelAgreement) || $info['duration_seconds'] === null) {
+            return [
+                'status_note'          => (string) ($info['unsupported_reason'] ?? 'sem dados'),
+                'active_seconds'       => null,
+                'active_wall_seconds'  => null,
+                'waiting_seconds'      => null,
+                'margin_seconds'       => null,
+                'calculated_deadline'  => null,
+                'deadline_label'       => 'sem dados',
+                'glpi_deadline'        => $glpiDeadline,
+                'diff_vs_glpi_seconds' => null,
+            ];
+        }
+
+        if ($beginDate === '' || self::parseDateTime($beginDate) === null || self::parseDateTime($analysisTime) === null) {
+            return [
+                'status_note'          => 'Data de início inválida',
+                'active_seconds'       => null,
+                'active_wall_seconds'  => null,
+                'waiting_seconds'      => null,
+                'margin_seconds'       => null,
+                'calculated_deadline'  => null,
+                'deadline_label'       => 'sem dados',
+                'glpi_deadline'        => $glpiDeadline,
+                'diff_vs_glpi_seconds' => null,
+            ];
+        }
+
+        $takeIntoAccount = (string) ($ticketFields['takeintoaccountdate'] ?? '');
+        $isOwned         = $takeIntoAccount !== '' && self::parseDateTime($takeIntoAccount) !== null;
+        $refTime         = $isOwned ? $takeIntoAccount : $analysisTime;
+
+        $computed     = $object->computeDate($beginDate, 0);
+        $baseDeadline = is_string($computed) && $computed !== '' ? $computed : null;
+
+        if ($refTime > $beginDate) {
+            $activeSeconds = (int) $object->getActiveTimeBetween($beginDate, $refTime);
+            $activeWall    = self::diffSeconds($beginDate, $refTime);
+        } else {
+            $activeSeconds = 0;
+            $activeWall    = 0;
+        }
+
+        if ($info['work_in_days'] && $baseDeadline !== null) {
+            if ($refTime <= $baseDeadline) {
+                $marginSeconds = (int) $object->getActiveTimeBetween($refTime, $baseDeadline);
+            } else {
+                $marginSeconds = -1 * (int) $object->getActiveTimeBetween($baseDeadline, $refTime);
+            }
+        } else {
+            $marginSeconds = $info['duration_seconds'] - $activeSeconds;
+        }
+
+        if ($isOwned) {
+            $outcome       = $marginSeconds >= 0 ? 'Cumprido' : 'Fora do prazo';
+            $statusNote    = $outcome . ' (assumido em ' . $takeIntoAccount . ')';
+            $deadlineLabel = $baseDeadline !== null ? $baseDeadline . ' (' . $outcome . ')' : $outcome;
+        } else {
+            $statusNote    = $marginSeconds >= 0 ? 'Em curso (aguarda atendimento)' : 'Em curso (fora do prazo)';
+            $deadlineLabel = $baseDeadline ?? 'sem dados';
+        }
+
+        $diffVsGlpi = ($baseDeadline !== null && $glpiDeadline !== '')
+            ? self::diffSeconds($glpiDeadline, $baseDeadline)
+            : null;
+
+        return [
+            'status_note'          => $statusNote,
+            'active_seconds'       => $activeSeconds,
+            'active_wall_seconds'  => $activeWall,
+            'waiting_seconds'      => null,
+            'margin_seconds'       => $marginSeconds,
+            'calculated_deadline'  => $baseDeadline,
+            'deadline_label'       => $deadlineLabel,
+            'glpi_deadline'        => $glpiDeadline,
+            'diff_vs_glpi_seconds' => $diffVsGlpi,
+        ];
+    }
+
+    private static function resolveBeginDate(array $ticketFields, string $beginField): string
+    {
+        $val = (string) ($ticketFields[$beginField] ?? '');
+        if ($val !== '' && self::parseDateTime($val) !== null) {
+            return $val;
+        }
+        return (string) ($ticketFields['date'] ?? '');
     }
 
     public static function classifyStatus(int $status): string

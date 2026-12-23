@@ -1,26 +1,21 @@
 # SLA Telemetry (GLPI 11 Plugin)
 
-Plugin **só de leitura** (*read-only*) para o GLPI 11 que reconstrói a linha temporal de estados de um ticket a partir de `glpi_logs` e valida de forma independente a margem útil e a data-limite TTR face ao cálculo interno do GLPI.
+Plugin **só de leitura** (*read-only*) para o GLPI 11 que reconstrói a linha temporal de estados de um ticket a partir de `glpi_logs` e valida de forma independente as margens úteis e datas-limite de **SLA (TTR/TTO)** e **OLA (TTR/TTO)** face ao cálculo interno do GLPI.
 
 ## Requisitos
 
 * **GLPI:** 11.0.x (validado em 11.0.13)
 * **PHP:** 8.2+ (validado em 8.5.13)
 
-## Funcionalidades (`v0.1.0`)
+## Funcionalidades (`v0.2.0`)
 
 * Separador **SLA Telemetry** nos tickets (respeitando `Ticket::canViewItem()`).
+* Motor de cálculo isolado em `src/SlaCalculator.php`, separado da vista em `src/TicketTab.php`.
+* Suporte a **SLA TTR**, **SLA TTO**, **OLA TTR** e **OLA TTO** com validação ao segundo face ao GLPI.
 * Reconstrução cronológica das transições de estado (`id_search_option = 12`, `linked_action = 0` em `glpi_logs`).
-* Separação entre duração de relógio corrido e duração útil segundo o calendário do SLA.
+* Separação entre duração de relógio corrido e duração útil por calendário (`SLA TTR` e `OLA TTR`).
 * Suporte a calendários 24×7, calendários de horário útil e calendário herdado da entidade (`use_ticket_calendar = 1`).
-* Cálculo independente da margem útil e da data-limite TTR, com comparação ao segundo face a `time_to_resolve`.
 * Operação estritamente só de leitura (não escreve em `glpi_tickets` nem gera entradas no histórico).
-
-## Fora de âmbito nesta versão
-
-* Telemetria de **TTO** e **OLA**.
-* Validação em produção de `use_ticket_calendar = 1` com múltiplos níveis de subentidades.
-* Extração do motor de cálculo para uma classe dedicada (`SlaCalculator`) separada da apresentação.
 
 ## Instalação
 

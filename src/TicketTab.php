@@ -32,13 +32,7 @@ class TicketTab extends CommonGLPI
         $analysisTime = (string) ($_SESSION['glpi_currenttime'] ?? date('Y-m-d H:i:s'));
         $result       = SlaCalculator::analyze($item->fields, $analysisTime);
 
-        self::render(
-            $item->fields,
-            $result['timeline'],
-            $result['sla'],
-            $result['evaluation'],
-            $analysisTime
-        );
+        self::render($item->fields, $result, $analysisTime);
 
         return true;
     }
@@ -69,11 +63,22 @@ class TicketTab extends CommonGLPI
         return sprintf('%s%dh %02dm %02ds (%s%d s)', $prefix, $hours, $mins, $secs, $prefix, $abs);
     }
 
+    private static function formatDiff(?int $diffSeconds): string
+    {
+        if ($diffSeconds === null) {
+            return 'sem dados';
+        }
+        if ($diffSeconds === 0) {
+            return '0 s (coincide exatamente)';
+        }
+        return self::formatDuration($diffSeconds, true);
+    }
+
     private static function roleLabel(string $role): string
     {
         return match ($role) {
-            'active'   => 'Ativo (conta SLA)',
-            'waiting'  => 'Pausa (suspende SLA)',
+            'active'   => 'Ativo (conta TTR)',
+            'waiting'  => 'Pausa (suspende TTR)',
             'terminal' => 'Terminado',
             default    => 'sem dados',
         };
@@ -86,64 +91,67 @@ class TicketTab extends CommonGLPI
 
     /**
      * @param array<string, mixed> $ticketFields
-     * @param array{valid:bool, intervals:list<array{status:int, start:string, end:string, wall_seconds:?int, sla_seconds:?int, role:string, ongoing:bool}>, active_wall_seconds:?int, waiting_wall_seconds:?int, active_sla_seconds:?int, waiting_sla_seconds:?int} $timeline
-     * @param array{has_sla:bool, supported:bool, id:int, name:string, duration_seconds:?int, calendar_name:string} $slaInfo
-     * @param array{status_note:string, margin_seconds:?int, calculated_deadline:?string, deadline_label:string, diff_vs_glpi_seconds:?int} $evaluation
+     * @param array<string, mixed> $result
      */
-    private static function render(
-        array $ticketFields,
-        array $timeline,
-        array $slaInfo,
-        array $evaluation,
-        string $analysisTime
-    ): void {
-        $openDate       = (string) ($ticketFields['date'] ?? '');
-        $ttr            = (string) ($ticketFields['time_to_resolve'] ?? '');
-        $glpiSlaWaiting = isset($ticketFields['sla_waiting_duration']) ? (int) $ticketFields['sla_waiting_duration'] : null;
-        $currentStatus  = (int) ($ticketFields['status'] ?? 0);
-
-        $slaLabel = $slaInfo['has_sla']
-            ? $slaInfo['name'] . ' (ID ' . $slaInfo['id'] . ') — ' . self::formatDuration($slaInfo['duration_seconds'])
-            : 'sem dados';
-
-        $diffLabel = $evaluation['diff_vs_glpi_seconds'] === null
-            ? 'sem dados'
-            : ($evaluation['diff_vs_glpi_seconds'] === 0
-                ? '0 s (coincide exatamente)'
-                : self::formatDuration($evaluation['diff_vs_glpi_seconds'], true));
+    private static function render(array $ticketFields, array $result, string $analysisTime): void
+    {
+        $openDate        = (string) ($ticketFields['date'] ?? '');
+        $takeIntoAccount = (string) ($ticketFields['takeintoaccountdate'] ?? '');
+        $currentStatus   = (int) ($ticketFields['status'] ?? 0);
+        $agreements      = $result['agreements'];
+        $baseTimeline    = $result['base_timeline'];
 
         echo '<div class="container-fluid py-3">';
-        echo '<h3 class="mb-3">SLA Telemetry — Diagnóstico e validação TTR (só leitura)</h3>';
+        echo '<h3 class="mb-3">SLA / OLA Telemetry — Diagnóstico e validação (só leitura)</h3>';
 
+        // Contexto do ticket
         echo '<table class="table table-sm table-bordered mb-4">';
         echo '<tbody>';
         echo '<tr><th style="width:280px;">Abertura (GLPI)</th><td>' . self::esc($openDate !== '' ? $openDate : 'sem dados') . '</td></tr>';
         echo '<tr><th>Instante de análise</th><td>' . self::esc($analysisTime) . '</td></tr>';
         echo '<tr><th>Estado atual</th><td>' . self::esc(self::statusLabel($currentStatus)) . ' (' . $currentStatus . ')</td></tr>';
-        echo '<tr><th>SLA TTR</th><td>' . self::esc($slaLabel) . '</td></tr>';
-        echo '<tr><th>Calendário SLA</th><td>' . self::esc($slaInfo['calendar_name']) . '</td></tr>';
-        echo '<tr><th>Situação do cálculo</th><td>' . self::esc($evaluation['status_note']) . '</td></tr>';
-        echo '<tr><th>Tempo ativo (calendário SLA)</th><td>' . self::esc(self::formatDuration($timeline['active_sla_seconds'])) . '</td></tr>';
-        echo '<tr><th>Tempo ativo (relógio corrido)</th><td>' . self::esc(self::formatDuration($timeline['active_wall_seconds'])) . '</td></tr>';
-        echo '<tr><th>Tempo em pausa (calendário SLA)</th><td>' . self::esc(self::formatDuration($timeline['waiting_sla_seconds'])) . '</td></tr>';
-        echo '<tr><th>Espera SLA registada pelo GLPI</th><td>' . self::esc(self::formatDuration($glpiSlaWaiting)) . '</td></tr>';
-        echo '<tr><th>Margem útil exata (calculada)</th><td>' . self::esc(self::formatDuration($evaluation['margin_seconds'], true)) . '</td></tr>';
-        echo '<tr><th>Data-limite calculada (independente)</th><td><strong>' . self::esc($evaluation['deadline_label']) . '</strong></td></tr>';
-        echo '<tr><th>TTR (calculado pelo GLPI)</th><td><strong>' . self::esc($ttr !== '' ? $ttr : 'sem dados') . '</strong></td></tr>';
-        echo '<tr><th>Diferença (Calculado vs. GLPI)</th><td>' . self::esc($diffLabel) . '</td></tr>';
+        echo '<tr><th>Tomada em conta (TTO)</th><td>' . self::esc($takeIntoAccount !== '' ? $takeIntoAccount : 'ainda não assumido') . '</td></tr>';
         echo '</tbody>';
         echo '</table>';
 
+        // Secções por acordo configurado
+        $activeAgreements = array_filter(
+            $agreements,
+            static fn (array $item): bool => (bool) ($item['info']['has_agreement'] ?? false)
+        );
+
+        if ($activeAgreements === []) {
+            echo '<div class="alert alert-secondary mb-4">Sem SLA ou OLA associado a este ticket.</div>';
+        } else {
+            foreach ($activeAgreements as $agreement) {
+                self::renderAgreementCard($ticketFields, $agreement);
+            }
+        }
+
+        // Linha temporal de estados
+        $slaTtrTimeline = ($agreements['sla_ttr']['info']['has_agreement'] ?? false) ? $agreements['sla_ttr']['timeline'] : null;
+        $olaTtrTimeline = ($agreements['ola_ttr']['info']['has_agreement'] ?? false) ? $agreements['ola_ttr']['timeline'] : null;
+
+        echo '<h4 class="mb-2">Linha temporal de estados (glpi_logs)</h4>';
         echo '<table class="table table-sm table-striped table-bordered">';
         echo '<thead><tr>';
-        echo '<th>#</th><th>Estado</th><th>Início</th><th>Fim</th><th>Duração (relógio)</th><th>Duração (calendário SLA)</th><th>Regra SLA</th>';
+        echo '<th>#</th><th>Estado</th><th>Início</th><th>Fim</th><th>Duração (relógio)</th>';
+        if ($slaTtrTimeline !== null) {
+            echo '<th>Duração (SLA TTR)</th>';
+        }
+        if ($olaTtrTimeline !== null) {
+            echo '<th>Duração (OLA TTR)</th>';
+        }
+        echo '<th>Regra TTR</th>';
         echo '</tr></thead>';
         echo '<tbody>';
 
-        if ($timeline['intervals'] === []) {
-            echo '<tr><td colspan="7">sem dados</td></tr>';
+        $colspan = 6 + ($slaTtrTimeline !== null ? 1 : 0) + ($olaTtrTimeline !== null ? 1 : 0);
+
+        if ($baseTimeline['intervals'] === []) {
+            echo '<tr><td colspan="' . $colspan . '">sem dados</td></tr>';
         } else {
-            foreach ($timeline['intervals'] as $idx => $span) {
+            foreach ($baseTimeline['intervals'] as $idx => $span) {
                 $endLabel = $span['ongoing'] ? $span['end'] . ' (atual)' : $span['end'];
 
                 echo '<tr>';
@@ -152,7 +160,16 @@ class TicketTab extends CommonGLPI
                 echo '<td>' . self::esc($span['start']) . '</td>';
                 echo '<td>' . self::esc($endLabel) . '</td>';
                 echo '<td>' . self::esc(self::formatDuration($span['wall_seconds'])) . '</td>';
-                echo '<td>' . self::esc(self::formatDuration($span['sla_seconds'])) . '</td>';
+
+                if ($slaTtrTimeline !== null) {
+                    $slaSecs = self::findAgreementSecondsForSpan($slaTtrTimeline['intervals'], $span['end']);
+                    echo '<td>' . self::esc(self::formatDuration($slaSecs)) . '</td>';
+                }
+                if ($olaTtrTimeline !== null) {
+                    $olaSecs = self::findAgreementSecondsForSpan($olaTtrTimeline['intervals'], $span['end']);
+                    echo '<td>' . self::esc(self::formatDuration($olaSecs)) . '</td>';
+                }
+
                 echo '<td>' . self::esc(self::roleLabel($span['role'])) . '</td>';
                 echo '</tr>';
             }
@@ -161,5 +178,54 @@ class TicketTab extends CommonGLPI
         echo '</tbody>';
         echo '</table>';
         echo '</div>';
+    }
+
+    /**
+     * @param array<string, mixed> $ticketFields
+     * @param array<string, mixed> $agreement
+     */
+    private static function renderAgreementCard(array $ticketFields, array $agreement): void
+    {
+        $info       = $agreement['info'];
+        $eval       = $agreement['evaluation'];
+        $isTtr      = $agreement['mode'] === 'ttr';
+        $waitField  = $agreement['waiting_field'];
+        $glpiWait   = ($waitField !== null && isset($ticketFields[$waitField])) ? (int) $ticketFields[$waitField] : null;
+        $titleLabel = $info['name'] . ' (ID ' . $info['id'] . ') — ' . self::formatDuration($info['duration_seconds']);
+
+        echo '<h4 class="mb-2">' . self::esc((string) $agreement['label']) . '</h4>';
+        echo '<table class="table table-sm table-bordered mb-4">';
+        echo '<tbody>';
+        echo '<tr><th style="width:280px;">Acordo</th><td>' . self::esc($titleLabel) . '</td></tr>';
+        echo '<tr><th>Início do acordo</th><td>' . self::esc((string) $agreement['begin_date']) . '</td></tr>';
+        echo '<tr><th>Calendário</th><td>' . self::esc((string) $info['calendar_name']) . '</td></tr>';
+        echo '<tr><th>Situação do cálculo</th><td>' . self::esc((string) $eval['status_note']) . '</td></tr>';
+        echo '<tr><th>Tempo ativo (calendário)</th><td>' . self::esc(self::formatDuration($eval['active_seconds'])) . '</td></tr>';
+        echo '<tr><th>Tempo ativo (relógio corrido)</th><td>' . self::esc(self::formatDuration($eval['active_wall_seconds'])) . '</td></tr>';
+
+        if ($isTtr) {
+            echo '<tr><th>Tempo em pausa (calendário)</th><td>' . self::esc(self::formatDuration($eval['waiting_seconds'])) . '</td></tr>';
+            echo '<tr><th>Espera registada pelo GLPI</th><td>' . self::esc(self::formatDuration($glpiWait)) . '</td></tr>';
+        }
+
+        echo '<tr><th>Margem útil exata (calculada)</th><td>' . self::esc(self::formatDuration($eval['margin_seconds'], true)) . '</td></tr>';
+        echo '<tr><th>Data-limite calculada (independente)</th><td><strong>' . self::esc((string) $eval['deadline_label']) . '</strong></td></tr>';
+        echo '<tr><th>Data-limite (calculada pelo GLPI)</th><td><strong>' . self::esc($eval['glpi_deadline'] !== '' ? (string) $eval['glpi_deadline'] : 'sem dados') . '</strong></td></tr>';
+        echo '<tr><th>Diferença (Calculado vs. GLPI)</th><td>' . self::esc(self::formatDiff($eval['diff_vs_glpi_seconds'])) . '</td></tr>';
+        echo '</tbody>';
+        echo '</table>';
+    }
+
+    /**
+     * @param list<array{end:string, agreement_seconds:?int}> $intervals
+     */
+    private static function findAgreementSecondsForSpan(array $intervals, string $end): ?int
+    {
+        foreach ($intervals as $item) {
+            if ($item['end'] === $end) {
+                return $item['agreement_seconds'];
+            }
+        }
+        return null;
     }
 }
