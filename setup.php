@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-define('PLUGIN_SLATELEMETRY_VERSION', '0.1.0');
+define('PLUGIN_SLATELEMETRY_VERSION', '0.2.0');
 
 function plugin_init_slatelemetry(): void
 {
