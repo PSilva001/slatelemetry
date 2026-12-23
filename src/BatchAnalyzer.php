@@ -15,9 +15,17 @@ final class BatchAnalyzer
         'ola_tto' => 'olas_id_tto',
     ];
 
+    public const STATE_LABELS = [
+        'incoming' => 'Novo',
+        'assigned' => 'Atribuído',
+        'planned'  => 'Planeado',
+        'waiting'  => 'Pendente (pausa)',
+        'reopen'   => 'Solucionado → Reaberto (pausa)',
+    ];
+
     /**
-     * Executa auditoria e comparação (cumpridos vs. em curso vs. falhados) sobre um lote de tickets (só leitura).
-     * Utiliza prefetch de glpi_logs em lote e cache de acordos/calendários para evitar queries N+1.
+     * Executa auditoria (só leitura) sobre os tickets mais recentes e compara apenas tickets concluídos,
+     * agrupados por acordo, calendário e categoria ITIL, com mediana por estado e número de casos.
      *
      * @param array{
      *   agreement?: string,
@@ -40,6 +48,7 @@ final class BatchAnalyzer
         }
 
         $idField  = self::AGREEMENT_ID_FIELDS[$agreementKey];
+        $mode     = str_ends_with($agreementKey, '_tto') ? 'tto' : 'ttr';
         $status   = (string) ($filters['status'] ?? 'all');
         $since    = isset($filters['since']) && $filters['since'] !== '' ? (string) $filters['since'] : null;
         $until    = isset($filters['until']) && $filters['until'] !== '' ? (string) $filters['until'] : null;
@@ -78,6 +87,7 @@ final class BatchAnalyzer
                 'id',
                 'name',
                 'entities_id',
+                'itilcategories_id',
                 'status',
                 'date',
                 'takeintoaccountdate',
@@ -96,34 +106,46 @@ final class BatchAnalyzer
             ],
             'FROM'  => 'glpi_tickets',
             'WHERE' => $where,
-            'ORDER' => ['id ASC'],
-            'LIMIT' => $limit,
+            'ORDER' => ['date DESC', 'id DESC'],
+            'LIMIT' => $limit + 1,
         ]);
 
-        $tickets   = [];
-        $ticketIds = [];
+        $tickets     = [];
+        $ticketIds   = [];
+        $categoryIds = [];
+        $truncated   = false;
+
         foreach ($iterator as $row) {
-            $tickets[]   = $row;
-            $ticketIds[] = (int) $row['id'];
+            if (count($tickets) >= $limit) {
+                $truncated = true;
+                break;
+            }
+            $tickets[]     = $row;
+            $ticketIds[]   = (int) $row['id'];
+            $categoryIds[] = (int) ($row['itilcategories_id'] ?? 0);
         }
 
         $transitionsByTicket = SlaCalculator::fetchStatusTransitionsBatch($ticketIds);
+        $categoryNames       = self::fetchCategoryNames($categoryIds);
         $agreementCache      = [];
 
-        $compliant  = self::emptyBucket();
-        $inProgress = self::emptyBucket();
-        $breached   = self::emptyBucket();
-
+        $groups            = [];
         $totalTickets      = 0;
         $exactMatches      = 0;
         $noDiffComparable  = 0;
         $unclassifiedCount = 0;
+        $concludedCount    = 0;
+        $excludedOpenCount = 0;
         $drifts            = [];
         $invalidTickets    = [];
 
         foreach ($tickets as $row) {
             $totalTickets++;
             $ticketId       = (int) $row['id'];
+            $categoryId     = (int) ($row['itilcategories_id'] ?? 0);
+            $categoryName   = $categoryId > 0
+                ? ($categoryNames[$categoryId] ?? ('Categoria #' . $categoryId))
+                : 'Sem categoria';
             $transitionData = $transitionsByTicket[$ticketId] ?? [
                 'valid'        => true,
                 'transitions'  => [],
@@ -138,9 +160,9 @@ final class BatchAnalyzer
                 $agreementCache
             );
             $agree    = $result['agreements'][$agreementKey];
+            $info     = $agree['info'];
             $eval     = $agree['evaluation'];
             $timeline = $agree['timeline'];
-            $mode     = (string) ($agree['mode'] ?? 'ttr');
 
             $diff = $eval['diff_vs_glpi_seconds'];
             if ($diff === 0) {
@@ -168,20 +190,9 @@ final class BatchAnalyzer
                 continue;
             }
 
-            $pauseCount  = 0;
-            $reopenCount = 0;
             $isConcluded = false;
-
             if ($mode === 'ttr') {
                 if (is_array($timeline) && isset($timeline['intervals']) && $timeline['intervals'] !== []) {
-                    foreach ($timeline['intervals'] as $span) {
-                        if ($span['role'] === 'waiting') {
-                            $pauseCount++;
-                        } elseif ($span['role'] === 'waiting_reopen') {
-                            $pauseCount++;
-                            $reopenCount++;
-                        }
-                    }
                     $lastSpan    = $timeline['intervals'][count($timeline['intervals']) - 1];
                     $isConcluded = ($lastSpan['role'] === 'terminal');
                 }
@@ -190,21 +201,81 @@ final class BatchAnalyzer
                 $isConcluded     = $takeIntoAccount !== '' && SlaCalculator::parseDateTime($takeIntoAccount) !== null;
             }
 
-            $margin = (int) $eval['margin_seconds'];
-            if ($margin < 0) {
-                self::pushToBucket($breached, $eval, $pauseCount, $reopenCount);
-            } elseif ($isConcluded) {
-                self::pushToBucket($compliant, $eval, $pauseCount, $reopenCount);
-            } else {
-                self::pushToBucket($inProgress, $eval, $pauseCount, $reopenCount);
+            if (!$isConcluded) {
+                $excludedOpenCount++;
+                continue;
             }
+
+            $concludedCount++;
+            $agreementId   = (int) ($info['id'] ?? 0);
+            $agreementName = (string) ($info['name'] ?? ('Acordo #' . $agreementId));
+            $calendarId    = (int) ($info['calendar_id'] ?? 0);
+            $calendarName  = (string) ($info['calendar_name'] ?? 'sem dados');
+            $groupKey      = $agreementId . ':' . $calendarId . ':' . $categoryId;
+
+            if (!isset($groups[$groupKey])) {
+                $groups[$groupKey] = [
+                    'agreement_id'   => $agreementId,
+                    'agreement_name' => $agreementName,
+                    'calendar_id'    => $calendarId,
+                    'calendar_name'  => $calendarName,
+                    'category_id'    => $categoryId,
+                    'category_name'  => $categoryName,
+                    'compliant'      => self::emptyBucket(),
+                    'breached'       => self::emptyBucket(),
+                ];
+            }
+
+            $stateDurations = ($mode === 'ttr' && is_array($timeline) && isset($timeline['intervals']))
+                ? self::extractStateDurations($timeline['intervals'])
+                : [];
+
+            $outcomeKey = ((int) $eval['margin_seconds'] >= 0) ? 'compliant' : 'breached';
+            self::pushToBucket(
+                $groups[$groupKey][$outcomeKey],
+                $eval['active_seconds'] !== null ? (int) $eval['active_seconds'] : null,
+                $stateDurations
+            );
         }
+
+        $comparisonGroups = [];
+        foreach ($groups as $g) {
+            $comparisonGroups[] = [
+                'agreement_id'   => $g['agreement_id'],
+                'agreement_name' => $g['agreement_name'],
+                'calendar_id'    => $g['calendar_id'],
+                'calendar_name'  => $g['calendar_name'],
+                'category_id'    => $g['category_id'],
+                'category_name'  => $g['category_name'],
+                'compliant'      => self::summarizeBucket($g['compliant']),
+                'breached'       => self::summarizeBucket($g['breached']),
+            ];
+        }
+
+        usort(
+            $comparisonGroups,
+            static function (array $a, array $b): int {
+                $totalA = $a['compliant']['count'] + $a['breached']['count'];
+                $totalB = $b['compliant']['count'] + $b['breached']['count'];
+                if ($totalA !== $totalB) {
+                    return $totalB <=> $totalA;
+                }
+                return strcmp(
+                    $a['agreement_name'] . '|' . $a['category_name'],
+                    $b['agreement_name'] . '|' . $b['category_name']
+                );
+            }
+        );
 
         return [
             'meta' => [
-                'agreement'     => $agreementKey,
-                'analysis_time' => $analysisTime,
-                'filters'       => [
+                'agreement'        => $agreementKey,
+                'mode'             => $mode,
+                'uses_log_history' => ($mode === 'ttr'),
+                'analysis_time'    => $analysisTime,
+                'truncated'        => $truncated,
+                'limit'            => $limit,
+                'filters'          => [
                     'status'   => $status,
                     'since'    => $since,
                     'until'    => $until,
@@ -214,102 +285,156 @@ final class BatchAnalyzer
                 ],
             ],
             'integrity' => [
-                'total_tickets'      => $totalTickets,
-                'exact_matches'      => $exactMatches,
-                'drift_count'        => count($drifts),
-                'no_diff_comparable' => $noDiffComparable,
-                'unclassified_count' => $unclassifiedCount,
-                'drifts'             => $drifts,
-                'invalid_tickets'    => $invalidTickets,
+                'total_tickets'       => $totalTickets,
+                'exact_matches'       => $exactMatches,
+                'drift_count'         => count($drifts),
+                'no_diff_comparable'  => $noDiffComparable,
+                'unclassified_count'  => $unclassifiedCount,
+                'concluded_count'     => $concludedCount,
+                'excluded_open_count' => $excludedOpenCount,
+                'drifts'              => $drifts,
+                'invalid_tickets'     => $invalidTickets,
             ],
-            'comparison' => [
-                'compliant'   => self::summarizeBucket($compliant),
-                'in_progress' => self::summarizeBucket($inProgress),
-                'breached'    => self::summarizeBucket($breached),
-            ],
+            'comparison_groups' => $comparisonGroups,
         ];
     }
 
     /**
-     * @return array{count:int, active:list<int>, waiting:list<int>, margin:list<int>, pauses:list<int>, reopens:list<int>}
+     * Extrai os segundos acumulados por estado não terminal a partir dos intervalos de um acordo TTR.
+     *
+     * @param list<array{status:int, role:string, agreement_seconds:?int}> $intervals
+     * @return array<string, int>
+     */
+    public static function extractStateDurations(array $intervals): array
+    {
+        $totals = [];
+        foreach ($intervals as $span) {
+            $secs = $span['agreement_seconds'] ?? null;
+            if ($secs === null || $secs < 0) {
+                continue;
+            }
+            $stateKey = self::resolveStateBucketKey((int) $span['status'], (string) $span['role']);
+            if ($stateKey === null) {
+                continue;
+            }
+            $totals[$stateKey] = ($totals[$stateKey] ?? 0) + (int) $secs;
+        }
+        return $totals;
+    }
+
+    public static function resolveStateBucketKey(int $status, string $role): ?string
+    {
+        if ($role === 'terminal') {
+            return null;
+        }
+        if ($role === 'waiting_reopen') {
+            return 'reopen';
+        }
+        return match ($status) {
+            CommonITILObject::INCOMING => 'incoming',
+            CommonITILObject::ASSIGNED => 'assigned',
+            CommonITILObject::PLANNED  => 'planned',
+            CommonITILObject::WAITING  => 'waiting',
+            default                    => null,
+        };
+    }
+
+    /**
+     * @param list<int> $categoryIds
+     * @return array<int, string>
+     */
+    private static function fetchCategoryNames(array $categoryIds): array
+    {
+        global $DB;
+
+        $uniqueIds = array_values(array_unique(array_filter(
+            array_map('intval', $categoryIds),
+            static fn (int $id): bool => $id > 0
+        )));
+
+        if ($uniqueIds === []) {
+            return [];
+        }
+
+        $names    = [];
+        $iterator = $DB->request([
+            'SELECT' => ['id', 'completename', 'name'],
+            'FROM'   => 'glpi_itilcategories',
+            'WHERE'  => ['id' => $uniqueIds],
+        ]);
+
+        foreach ($iterator as $row) {
+            $id    = (int) $row['id'];
+            $label = trim((string) ($row['completename'] ?? ''));
+            if ($label === '') {
+                $label = trim((string) ($row['name'] ?? ''));
+            }
+            $names[$id] = $label !== '' ? $label : ('Categoria #' . $id);
+        }
+
+        return $names;
+    }
+
+    /**
+     * @return array{count:int, active:list<int>, states:array<string, list<int>>}
      */
     private static function emptyBucket(): array
     {
+        $states = [];
+        foreach (array_keys(self::STATE_LABELS) as $key) {
+            $states[$key] = [];
+        }
+
         return [
-            'count'   => 0,
-            'active'  => [],
-            'waiting' => [],
-            'margin'  => [],
-            'pauses'  => [],
-            'reopens' => [],
+            'count'  => 0,
+            'active' => [],
+            'states' => $states,
         ];
     }
 
     /**
-     * @param array{count:int, active:list<int>, waiting:list<int>, margin:list<int>, pauses:list<int>, reopens:list<int>} $bucket
-     * @param array<string, mixed> $eval
+     * @param array{count:int, active:list<int>, states:array<string, list<int>>} $bucket
+     * @param array<string, int> $stateDurations
      */
-    private static function pushToBucket(array &$bucket, array $eval, int $pauseCount, int $reopenCount): void
+    private static function pushToBucket(array &$bucket, ?int $activeSeconds, array $stateDurations): void
     {
         $bucket['count']++;
-        if ($eval['active_seconds'] !== null) {
-            $bucket['active'][] = (int) $eval['active_seconds'];
+        if ($activeSeconds !== null) {
+            $bucket['active'][] = $activeSeconds;
         }
-        if ($eval['waiting_seconds'] !== null) {
-            $bucket['waiting'][] = (int) $eval['waiting_seconds'];
+        foreach ($stateDurations as $stateKey => $seconds) {
+            if (isset($bucket['states'][$stateKey])) {
+                $bucket['states'][$stateKey][] = $seconds;
+            }
         }
-        if ($eval['margin_seconds'] !== null) {
-            $bucket['margin'][] = (int) $eval['margin_seconds'];
-        }
-        $bucket['pauses'][]  = $pauseCount;
-        $bucket['reopens'][] = $reopenCount;
     }
 
     /**
-     * @param array{count:int, active:list<int>, waiting:list<int>, margin:list<int>, pauses:list<int>, reopens:list<int>} $bucket
+     * @param array{count:int, active:list<int>, states:array<string, list<int>>} $bucket
      * @return array<string, mixed>
      */
     private static function summarizeBucket(array $bucket): array
     {
+        $statesSummary = [];
+        foreach (array_keys(self::STATE_LABELS) as $key) {
+            $values              = $bucket['states'][$key];
+            $statesSummary[$key] = [
+                'cases'       => count($values),
+                'med_seconds' => self::median($values),
+            ];
+        }
+
         return [
-            'count'               => $bucket['count'],
-            'avg_active_seconds'  => self::avg($bucket['active']),
-            'med_active_seconds'  => self::median($bucket['active']),
-            'avg_waiting_seconds' => self::avg($bucket['waiting']),
-            'med_waiting_seconds' => self::median($bucket['waiting']),
-            'avg_margin_seconds'  => self::avg($bucket['margin']),
-            'med_margin_seconds'  => self::median($bucket['margin']),
-            'avg_pauses'          => self::avgFloat($bucket['pauses']),
-            'avg_reopens'         => self::avgFloat($bucket['reopens']),
+            'count'              => $bucket['count'],
+            'med_active_seconds' => self::median($bucket['active']),
+            'states'             => $statesSummary,
         ];
     }
 
     /**
      * @param list<int> $values
      */
-    private static function avg(array $values): ?int
-    {
-        if ($values === []) {
-            return null;
-        }
-        return (int) round(array_sum($values) / count($values));
-    }
-
-    /**
-     * @param list<int> $values
-     */
-    private static function avgFloat(array $values): ?float
-    {
-        if ($values === []) {
-            return null;
-        }
-        return round(array_sum($values) / count($values), 2);
-    }
-
-    /**
-     * @param list<int> $values
-     */
-    private static function median(array $values): ?int
+    public static function median(array $values): ?int
     {
         $count = count($values);
         if ($count === 0) {

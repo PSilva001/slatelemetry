@@ -572,7 +572,7 @@ final class SlaCalculator
      * @param array<string, mixed> $info
      * @return array<string, mixed>
      */
-    private static function evaluateTtr(
+    public static function evaluateTtr(
         array $ticketFields,
         array $timeline,
         array $info,
@@ -697,7 +697,7 @@ final class SlaCalculator
      * @param array<string, mixed> $info
      * @return array<string, mixed>
      */
-    private static function evaluateTto(
+    public static function evaluateTto(
         array $ticketFields,
         array $info,
         string $beginDate,

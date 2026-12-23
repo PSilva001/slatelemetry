@@ -6,7 +6,7 @@ use Glpi\Plugin\Hooks;
 use GlpiPlugin\Slatelemetry\AuditReport;
 use GlpiPlugin\Slatelemetry\TicketTab;
 
-define('PLUGIN_SLATELEMETRY_VERSION', '0.4.0');
+define('PLUGIN_SLATELEMETRY_VERSION', '0.4.1');
 
 function plugin_init_slatelemetry(): void
 {
