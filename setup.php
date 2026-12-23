@@ -2,16 +2,28 @@
 
 declare(strict_types=1);
 
-define('PLUGIN_SLATELEMETRY_VERSION', '0.3.0');
+use Glpi\Plugin\Hooks;
+use GlpiPlugin\Slatelemetry\AuditReport;
+use GlpiPlugin\Slatelemetry\TicketTab;
+
+define('PLUGIN_SLATELEMETRY_VERSION', '0.4.0');
 
 function plugin_init_slatelemetry(): void
 {
+    global $PLUGIN_HOOKS;
+
     Plugin::registerClass(
-        \GlpiPlugin\Slatelemetry\TicketTab::class,
+        TicketTab::class,
         [
             'addtabon' => Ticket::class,
         ]
     );
+
+    if (AuditReport::canView()) {
+        $PLUGIN_HOOKS[Hooks::MENU_TOADD]['slatelemetry'] = [
+            'helpdesk' => AuditReport::class,
+        ];
+    }
 }
 
 function plugin_version_slatelemetry(): array

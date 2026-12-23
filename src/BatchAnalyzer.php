@@ -25,6 +25,7 @@ final class BatchAnalyzer
      *   since?: ?string,
      *   until?: ?string,
      *   entity?: ?int,
+     *   entities?: ?list<int>,
      *   limit?: int
      * } $filters
      * @return array<string, mixed>
@@ -38,19 +39,24 @@ final class BatchAnalyzer
             throw new \InvalidArgumentException('Acordo inválido: ' . $agreementKey);
         }
 
-        $idField = self::AGREEMENT_ID_FIELDS[$agreementKey];
-        $status  = (string) ($filters['status'] ?? 'all');
-        $since   = isset($filters['since']) && $filters['since'] !== '' ? (string) $filters['since'] : null;
-        $until   = isset($filters['until']) && $filters['until'] !== '' ? (string) $filters['until'] : null;
-        $entity  = isset($filters['entity']) && $filters['entity'] !== null ? (int) $filters['entity'] : null;
-        $limit   = max(1, min(5000, (int) ($filters['limit'] ?? 500)));
+        $idField  = self::AGREEMENT_ID_FIELDS[$agreementKey];
+        $status   = (string) ($filters['status'] ?? 'all');
+        $since    = isset($filters['since']) && $filters['since'] !== '' ? (string) $filters['since'] : null;
+        $until    = isset($filters['until']) && $filters['until'] !== '' ? (string) $filters['until'] : null;
+        $entity   = isset($filters['entity']) && $filters['entity'] !== null ? (int) $filters['entity'] : null;
+        $entities = isset($filters['entities']) && is_array($filters['entities'])
+            ? array_values(array_unique(array_map('intval', $filters['entities'])))
+            : null;
+        $limit    = max(1, min(5000, (int) ($filters['limit'] ?? 500)));
 
         $where = [
             'is_deleted' => 0,
             $idField     => ['>', 0],
         ];
 
-        if ($entity !== null && $entity >= 0) {
+        if ($entities !== null && $entities !== []) {
+            $where['entities_id'] = $entities;
+        } elseif ($entity !== null && $entity >= 0) {
             $where['entities_id'] = $entity;
         }
 
@@ -94,7 +100,7 @@ final class BatchAnalyzer
             'LIMIT' => $limit,
         ]);
 
-        $tickets = [];
+        $tickets   = [];
         $ticketIds = [];
         foreach ($iterator as $row) {
             $tickets[]   = $row;
@@ -199,11 +205,12 @@ final class BatchAnalyzer
                 'agreement'     => $agreementKey,
                 'analysis_time' => $analysisTime,
                 'filters'       => [
-                    'status' => $status,
-                    'since'  => $since,
-                    'until'  => $until,
-                    'entity' => $entity,
-                    'limit'  => $limit,
+                    'status'   => $status,
+                    'since'    => $since,
+                    'until'    => $until,
+                    'entity'   => $entity,
+                    'entities' => $entities,
+                    'limit'    => $limit,
                 ],
             ],
             'integrity' => [
