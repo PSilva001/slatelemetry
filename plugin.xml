@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<root>
+   <name>SLA Telemetry</name>
+   <key>slatelemetry</key>
+   <state>stable</state>
+   <logo>https://raw.githubusercontent.com/PSilva001/slatelemetry/main/audit-report.png</logo>
+   <description>
+      <short>
+         <en>Read-only SLA/OLA timeline reconstruction and batch auditing for GLPI 11.</en>
+         <pt>Reconstrução só de leitura de linhas temporais de SLA/OLA e auditoria em lote para GLPI 11.</pt>
+      </short>
+      <long>
+         <en>Read-only GLPI 11 plugin that reconstructs ticket status timelines from glpi_logs, audits SLA/OLA (TTR/TTO) active time, pauses, reopens and deadlines against glpi_tickets, and compares concluded tickets by agreement, calendar, ITIL category and state via CLI and web report.</en>
+         <pt>Plugin só de leitura para GLPI 11 que reconstrói linhas temporais de estados a partir de glpi_logs, audita tempos ativos, pausas, reaberturas e prazos de SLA/OLA (TTR/TTO) face a glpi_tickets, e compara tickets concluídos por acordo, calendário, categoria ITIL e estado via CLI e relatório web.</pt>
+      </long>
+   </description>
+   <homepage>https://github.com/PSilva001/slatelemetry</homepage>
+   <download>https://github.com/PSilva001/slatelemetry/releases</download>
+   <issues>https://github.com/PSilva001/slatelemetry/issues</issues>
+   <readme>https://raw.githubusercontent.com/PSilva001/slatelemetry/main/README.md</readme>
+   <authors>
+      <author>Pedro Silva</author>
+   </authors>
+   <versions>
+      <version>
+         <num>0.4.1</num>
+         <compatibility>~11.0.0</compatibility>
+         <download_url>https://github.com/PSilva001/slatelemetry/releases/download/v0.4.1/slatelemetry-0.4.1.tar.gz</download_url>
+      </version>
+   </versions>
+   <langs>
+      <lang>pt_PT</lang>
+   </langs>
+   <license>GPLv3+</license>
+   <tags>
+      <en>
+         <tag>sla</tag>
+         <tag>ola</tag>
+         <tag>audit</tag>
+         <tag>telemetry</tag>
+         <tag>reporting</tag>
+      </en>
+   </tags>
+</root>
