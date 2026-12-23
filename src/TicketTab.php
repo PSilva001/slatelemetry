@@ -5,13 +5,28 @@ declare(strict_types=1);
 namespace GlpiPlugin\Slatelemetry;
 
 use CommonGLPI;
+use Session;
 use Ticket;
 
 class TicketTab extends CommonGLPI
 {
+    private static function canAccessTab(CommonGLPI $item, $withtemplate = 0): bool
+    {
+        if (
+            $withtemplate
+            || !($item instanceof Ticket)
+            || Session::getCurrentInterface() !== 'central'
+            || !$item->canViewItem()
+        ) {
+            return false;
+        }
+
+        return true;
+    }
+
     public function getTabNameForItem(CommonGLPI $item, $withtemplate = 0)
     {
-        if ($withtemplate || !($item instanceof Ticket) || !$item->canViewItem()) {
+        if (!self::canAccessTab($item, $withtemplate)) {
             return '';
         }
 
@@ -20,7 +35,7 @@ class TicketTab extends CommonGLPI
 
     public static function displayTabContentForItem(CommonGLPI $item, $tabnum = 1, $withtemplate = 0)
     {
-        if ($withtemplate || !($item instanceof Ticket) || !$item->canViewItem()) {
+        if (!self::canAccessTab($item, $withtemplate)) {
             return false;
         }
 
@@ -77,10 +92,11 @@ class TicketTab extends CommonGLPI
     private static function roleLabel(string $role): string
     {
         return match ($role) {
-            'active'   => 'Ativo (conta TTR)',
-            'waiting'  => 'Pausa (suspende TTR)',
-            'terminal' => 'Terminado',
-            default    => 'sem dados',
+            'active'         => 'Ativo (conta TTR)',
+            'waiting'        => 'Pausa (suspende TTR)',
+            'waiting_reopen' => 'Pausa em Resolvido (reabertura)',
+            'terminal'       => 'Terminado',
+            default          => 'sem dados',
         };
     }
 
@@ -102,9 +118,8 @@ class TicketTab extends CommonGLPI
         $baseTimeline    = $result['base_timeline'];
 
         echo '<div class="container-fluid py-3">';
-        echo '<h3 class="mb-3">SLA / OLA Telemetry — Diagnóstico e validação (só leitura)</h3>';
+        echo '<h3 class="mb-3">SLA / OLA Telemetry — Diagnóstico e auditoria via glpi_logs (só leitura)</h3>';
 
-        // Contexto do ticket
         echo '<table class="table table-sm table-bordered mb-4">';
         echo '<tbody>';
         echo '<tr><th style="width:280px;">Abertura (GLPI)</th><td>' . self::esc($openDate !== '' ? $openDate : 'sem dados') . '</td></tr>';
@@ -114,7 +129,6 @@ class TicketTab extends CommonGLPI
         echo '</tbody>';
         echo '</table>';
 
-        // Secções por acordo configurado
         $activeAgreements = array_filter(
             $agreements,
             static fn (array $item): bool => (bool) ($item['info']['has_agreement'] ?? false)
@@ -128,7 +142,6 @@ class TicketTab extends CommonGLPI
             }
         }
 
-        // Linha temporal de estados
         $slaTtrTimeline = ($agreements['sla_ttr']['info']['has_agreement'] ?? false) ? $agreements['sla_ttr']['timeline'] : null;
         $olaTtrTimeline = ($agreements['ola_ttr']['info']['has_agreement'] ?? false) ? $agreements['ola_ttr']['timeline'] : null;
 
@@ -208,10 +221,10 @@ class TicketTab extends CommonGLPI
             echo '<tr><th>Espera registada pelo GLPI</th><td>' . self::esc(self::formatDuration($glpiWait)) . '</td></tr>';
         }
 
-        echo '<tr><th>Margem útil exata (calculada)</th><td>' . self::esc(self::formatDuration($eval['margin_seconds'], true)) . '</td></tr>';
-        echo '<tr><th>Data-limite calculada (independente)</th><td><strong>' . self::esc((string) $eval['deadline_label']) . '</strong></td></tr>';
+        echo '<tr><th>Margem útil exata (reconstruída)</th><td>' . self::esc(self::formatDuration($eval['margin_seconds'], true)) . '</td></tr>';
+        echo '<tr><th>Data-limite reconstruída (via glpi_logs)</th><td><strong>' . self::esc((string) $eval['deadline_label']) . '</strong></td></tr>';
         echo '<tr><th>Data-limite (calculada pelo GLPI)</th><td><strong>' . self::esc($eval['glpi_deadline'] !== '' ? (string) $eval['glpi_deadline'] : 'sem dados') . '</strong></td></tr>';
-        echo '<tr><th>Diferença (Calculado vs. GLPI)</th><td>' . self::esc(self::formatDiff($eval['diff_vs_glpi_seconds'])) . '</td></tr>';
+        echo '<tr><th>Diferença (Reconstruído vs. GLPI)</th><td>' . self::esc(self::formatDiff($eval['diff_vs_glpi_seconds'])) . '</td></tr>';
         echo '</tbody>';
         echo '</table>';
     }
