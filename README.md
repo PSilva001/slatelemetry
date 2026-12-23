@@ -57,6 +57,8 @@ php tests/SlaCalculatorTest.php
 | Auditoria CLI + Relatório Web (`front/audit.php`) | `sla_ttr`, `ola_ttr`, `sla_tto` | Recentes primeiro + aviso limite | Tabela + JSON | 0 desvios | `0 s` |
 | Acesso `Self-Service` (`helpdesk`) no separador e em `front/audit.php` | Permissões | N/A | Oculto / bloqueado | Bloqueado | Validado |
 
+![Relatório web SLA Telemetry Audit](audit-report.png)
+
 ## Instalação
 
 1. Copiar ou clonar o repositório para `<glpi_root>/plugins/slatelemetry`.
