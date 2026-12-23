@@ -18,7 +18,7 @@ final class AuditCommand extends AbstractCommand
         parent::configure();
 
         $this->setName('plugins:slatelemetry:audit');
-        $this->setDescription('Audita SLA/OLA em lote via glpi_logs e compara tickets cumpridos, em curso e falhados (só leitura).');
+        $this->setDescription('Audita SLA/OLA nos tickets mais recentes e compara concluídos por SLA, categoria e estado (só leitura).');
 
         $this->addOption(
             'agreement',
@@ -56,7 +56,7 @@ final class AuditCommand extends AbstractCommand
             'limit',
             'l',
             InputOption::VALUE_REQUIRED,
-            'Número máximo de tickets a analisar (1..5000)',
+            'Número máximo de tickets mais recentes a analisar (1..5000)',
             '500'
         );
         $this->addOption(
@@ -105,19 +105,32 @@ final class AuditCommand extends AbstractCommand
             return self::SUCCESS;
         }
 
+        $meta      = $report['meta'];
         $integrity = $report['integrity'];
-        $comp      = $report['comparison'];
+        $groups    = $report['comparison_groups'];
 
         $output->writeln(sprintf(
-            '<info>SLA Telemetry Audit — %s | Instante: %s | Estado: %s</info>',
+            '<info>SLA Telemetry Audit — %s | Instante: %s | Estado: %s | Ordenação: mais recentes primeiro</info>',
             strtoupper($agreement),
             $analysisTime,
             $status
         ));
+
+        if ($meta['truncated']) {
+            $output->writeln(sprintf(
+                '<comment>Aviso: resultados cortados no limite de %d tickets mais recentes (existem mais registos para estes filtros).</comment>',
+                (int) $meta['limit']
+            ));
+        }
+
+        if (!$meta['uses_log_history']) {
+            $output->writeln('<comment>Nota (TTO): a coincidência de prazo valida o cálculo do acordo/calendário, mas não valida transições em glpi_logs.</comment>');
+        }
+
         $output->writeln('');
 
         $integrityTable = new Table($output);
-        $integrityTable->setHeaderTitle('1. Integridade da Reconstrução (glpi_logs vs. GLPI)');
+        $integrityTable->setHeaderTitle('1. Integridade da Reconstrução');
         $integrityTable->setHeaders(['Métrica', 'Valor']);
         $integrityTable->setRows([
             ['Tickets analisados', $integrity['total_tickets']],
@@ -125,78 +138,59 @@ final class AuditCommand extends AbstractCommand
             ['Desvios (!= 0 s)', $integrity['drift_count']],
             ['Sem comparação de prazo (ex.: em pausa)', $integrity['no_diff_comparable']],
             ['Não classificados / glpi_logs inválidos', $integrity['unclassified_count']],
+            ['Concluídos incluídos na comparação', $integrity['concluded_count']],
+            ['Abertos excluídos da comparação', $integrity['excluded_open_count']],
         ]);
         $integrityTable->render();
         $output->writeln('');
 
-        $compTable = new Table($output);
-        $compTable->setHeaderTitle('2. Comparação: Cumpridos vs. Em Curso vs. Falhados');
-        $compTable->setHeaders([
-            'Métrica',
-            'Cumpridos (concluídos)',
-            'Em curso (no prazo)',
-            'Falhados (excedidos)',
-        ]);
-        $compTable->setRows([
-            [
-                'Quantidade de tickets',
-                $comp['compliant']['count'],
-                $comp['in_progress']['count'],
-                $comp['breached']['count'],
-            ],
-            [
-                'Tempo ativo (média)',
-                self::fmtDur($comp['compliant']['avg_active_seconds']),
-                self::fmtDur($comp['in_progress']['avg_active_seconds']),
-                self::fmtDur($comp['breached']['avg_active_seconds']),
-            ],
-            [
-                'Tempo ativo (mediana)',
-                self::fmtDur($comp['compliant']['med_active_seconds']),
-                self::fmtDur($comp['in_progress']['med_active_seconds']),
-                self::fmtDur($comp['breached']['med_active_seconds']),
-            ],
-            [
-                'Tempo em pausa (média)',
-                self::fmtDur($comp['compliant']['avg_waiting_seconds']),
-                self::fmtDur($comp['in_progress']['avg_waiting_seconds']),
-                self::fmtDur($comp['breached']['avg_waiting_seconds']),
-            ],
-            [
-                'Tempo em pausa (mediana)',
-                self::fmtDur($comp['compliant']['med_waiting_seconds']),
-                self::fmtDur($comp['in_progress']['med_waiting_seconds']),
-                self::fmtDur($comp['breached']['med_waiting_seconds']),
-            ],
-            [
-                'Margem útil (média)',
-                self::fmtDur($comp['compliant']['avg_margin_seconds'], true),
-                self::fmtDur($comp['in_progress']['avg_margin_seconds'], true),
-                self::fmtDur($comp['breached']['avg_margin_seconds'], true),
-            ],
-            [
-                'Margem útil (mediana)',
-                self::fmtDur($comp['compliant']['med_margin_seconds'], true),
-                self::fmtDur($comp['in_progress']['med_margin_seconds'], true),
-                self::fmtDur($comp['breached']['med_margin_seconds'], true),
-            ],
-            [
-                'Pausas por ticket (média)',
-                self::fmtFloat($comp['compliant']['avg_pauses']),
-                self::fmtFloat($comp['in_progress']['avg_pauses']),
-                self::fmtFloat($comp['breached']['avg_pauses']),
-            ],
-            [
-                'Reaberturas por ticket (média)',
-                self::fmtFloat($comp['compliant']['avg_reopens']),
-                self::fmtFloat($comp['in_progress']['avg_reopens']),
-                self::fmtFloat($comp['breached']['avg_reopens']),
-            ],
-        ]);
-        $compTable->render();
+        $output->writeln('<info>2. Comparação de Concluídos (Cumpridos vs. Falhados) por Acordo, Calendário e Categoria</info>');
+        if ($groups === []) {
+            $output->writeln(sprintf(
+                'Sem tickets concluídos nos filtros selecionados (%d abertos excluídos).',
+                (int) $integrity['excluded_open_count']
+            ));
+        } else {
+            foreach ($groups as $g) {
+                $compTable = new Table($output);
+                $compTable->setHeaderTitle(sprintf(
+                    '%s [%s] — %s',
+                    $g['agreement_name'],
+                    $g['calendar_name'],
+                    $g['category_name']
+                ));
+                $compTable->setHeaders([
+                    'Etapa / Estado',
+                    sprintf('Cumpridos (n=%d)', (int) $g['compliant']['count']),
+                    sprintf('Falhados (n=%d)', (int) $g['breached']['count']),
+                ]);
+
+                $rows = [];
+                if ($meta['mode'] === 'ttr') {
+                    foreach (BatchAnalyzer::STATE_LABELS as $stateKey => $stateLabel) {
+                        $cState = $g['compliant']['states'][$stateKey];
+                        $bState = $g['breached']['states'][$stateKey];
+                        $rows[] = [
+                            $stateLabel,
+                            self::fmtStateCell($cState['med_seconds'], (int) $cState['cases']),
+                            self::fmtStateCell($bState['med_seconds'], (int) $bState['cases']),
+                        ];
+                    }
+                } else {
+                    $rows[] = [
+                        'Tempo até atendimento (TTO)',
+                        self::fmtStateCell($g['compliant']['med_active_seconds'], (int) $g['compliant']['count']),
+                        self::fmtStateCell($g['breached']['med_active_seconds'], (int) $g['breached']['count']),
+                    ];
+                }
+
+                $compTable->setRows($rows);
+                $compTable->render();
+                $output->writeln('');
+            }
+        }
 
         if ($integrity['drifts'] !== []) {
-            $output->writeln('');
             $driftTable = new Table($output);
             $driftTable->setHeaderTitle('3. Tickets com Desvio (!= 0 s)');
             $driftTable->setHeaders(['Ticket ID', 'Título', 'Prazo GLPI', 'Prazo Reconstruído', 'Diferença']);
@@ -212,10 +206,10 @@ final class AuditCommand extends AbstractCommand
             }
             $driftTable->setRows($rows);
             $driftTable->render();
+            $output->writeln('');
         }
 
         if ($integrity['invalid_tickets'] !== []) {
-            $output->writeln('');
             $invTable = new Table($output);
             $invTable->setHeaderTitle('4. Tickets Não Classificados / Erro de Histórico');
             $invTable->setHeaders(['Ticket ID', 'Título', 'Motivo']);
@@ -228,6 +222,14 @@ final class AuditCommand extends AbstractCommand
         }
 
         return self::SUCCESS;
+    }
+
+    private static function fmtStateCell(?int $medSeconds, int $cases): string
+    {
+        if ($cases === 0 || $medSeconds === null) {
+            return '— (n=0)';
+        }
+        return sprintf('%s (n=%d)', self::fmtDur($medSeconds), $cases);
     }
 
     private static function fmtDur(?int $seconds, bool $signed = false): string
@@ -247,10 +249,5 @@ final class AuditCommand extends AbstractCommand
         $secs  = $abs % 60;
 
         return sprintf('%s%dh %02dm %02ds', $prefix, $hours, $mins, $secs);
-    }
-
-    private static function fmtFloat(?float $value): string
-    {
-        return $value === null ? 'n/a' : number_format($value, 2, '.', '');
     }
 }
